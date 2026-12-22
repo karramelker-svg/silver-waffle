@@ -8,16 +8,27 @@ st.set_page_config(
 )
 
 
-def hamta_aktiedata(ticker_symbol, forsok=2):
-  """Hämtar aktieinfo och historik med retry mot tillfälliga TLS/nätverksfel."""
-  for i in range(forsok):
+@st.cache_data(ttl=300)
+def hamta_aktiedata(ticker_symbol):
+  """Hämtar historik och info (cachas i 5 min för att undvika Yahoo-blockering)."""
+  for i in range(2):
     try:
       aktie = yf.Ticker(ticker_symbol)
-      info = aktie.info
       hist = aktie.history(period="5y")
+
+      info = {}
+      try:
+        info = aktie.info or {}
+      except Exception:
+        info = {}
+
+      # Om historik saknas helt, testa fast_info som backup
+      if hist is None or hist.empty:
+        return None, None, None, "Ingen prishistorik hittades."
+
       return aktie, info, hist, None
     except Exception as e:
-      if i < forsok - 1:
+      if i == 0:
         time.sleep(1)
         continue
       return None, None, None, str(e)
@@ -80,22 +91,28 @@ with tab1:
     with st.spinner(f"Hämtar data för {ticker}..."):
       aktie, info, hist, fel = hamta_aktiedata(ticker)
 
-    if fel:
-      st.error(f"Nätverks- eller datafel: {fel}")
-    elif not info or (
-        "regularMarketPrice" not in info and "currentPrice" not in info
-    ):
+    if fel or hist is None or hist.empty:
       st.warning(
           f"Kunde inte hitta **{ticker}**. Kontrollera stavningen (svenska"
           " aktier slutar på `.ST`, t.ex. `INVE-B.ST`)."
       )
     else:
-      namn = info.get("longName", ticker)
+      # Hämta pris från historiken först (fungerar även om aktie.info blockeras!)
+      slutpris = float(hist["Close"].iloc[-1])
+      pris = (
+          info.get("currentPrice")
+          or info.get("regularMarketPrice")
+          or slutpris
+      )
+      namn = info.get("longName") or info.get("shortName") or ticker
       sektor = info.get("sector", "Okänd / ETF eller Fond")
-      valuta = info.get("currency", "")
-      pris = info.get("currentPrice") or info.get("regularMarketPrice")
-      hogst_52v = info.get("fiftyTwoWeekHigh")
-      lagst_52v = info.get("fiftyTwoWeekLow")
+      valuta = info.get("currency", "USD")
+      hogst_52v = info.get("fiftyTwoWeekHigh") or float(
+          hist["High"].tail(252).max()
+      )
+      lagst_52v = info.get("fiftyTwoWeekLow") or float(
+          hist["Low"].tail(252).min()
+      )
       pe_tal = info.get("trailingPE")
       tillvaxt = info.get("revenueGrowth")
       utdelning = info.get("dividendYield")
@@ -103,31 +120,31 @@ with tab1:
       utv_idag = utv_1v = utv_1y = utv_5y = cagr_5y = None
       ma50 = ma200 = None
 
-      if hist is not None and not hist.empty:
-        slutpris = hist["Close"].iloc[-1]
-        if len(hist) > 1:
-          utv_idag = (
-              (slutpris - hist["Close"].iloc[-2]) / hist["Close"].iloc[-2]
-          ) * 100
-        if len(hist) > 5:
-          utv_1v = (
-              (slutpris - hist["Close"].iloc[-6]) / hist["Close"].iloc[-6]
-          ) * 100
-        if len(hist) > 252:
-          utv_1y = (
-              (slutpris - hist["Close"].iloc[-253]) / hist["Close"].iloc[-253]
-          ) * 100
-        if len(hist) > 20:
-          start_5y = hist["Close"].iloc[0]
-          utv_5y = ((slutpris - start_5y) / start_5y) * 100
-          ar_antal = len(hist) / 252
-          # BUGGFIX: Räkna bara CAGR om det finns minst 1 års historik!
-          if ar_antal >= 1.0 and start_5y > 0:
-            cagr_5y = (((slutpris / start_5y) ** (1 / ar_antal)) - 1) * 100
-        if len(hist) >= 50:
-          ma50 = hist["Close"].rolling(50).mean().iloc[-1]
-        if len(hist) >= 200:
-          ma200 = hist["Close"].rolling(200).mean().iloc[-1]
+      if len(hist) > 1:
+        utv_idag = (
+            (slutpris - float(hist["Close"].iloc[-2]))
+            / float(hist["Close"].iloc[-2])
+        ) * 100
+      if len(hist) > 5:
+        utv_1v = (
+            (slutpris - float(hist["Close"].iloc[-6]))
+            / float(hist["Close"].iloc[-6])
+        ) * 100
+      if len(hist) > 252:
+        utv_1y = (
+            (slutpris - float(hist["Close"].iloc[-253]))
+            / float(hist["Close"].iloc[-253])
+        ) * 100
+      if len(hist) > 20:
+        start_5y = float(hist["Close"].iloc[0])
+        utv_5y = ((slutpris - start_5y) / start_5y) * 100
+        ar_antal = len(hist) / 252
+        if ar_antal >= 1.0 and start_5y > 0:
+          cagr_5y = (((slutpris / start_5y) ** (1 / ar_antal)) - 1) * 100
+      if len(hist) >= 50:
+        ma50 = float(hist["Close"].rolling(50).mean().iloc[-1])
+      if len(hist) >= 200:
+        ma200 = float(hist["Close"].rolling(200).mean().iloc[-1])
 
       score = berakna_score(pris, ma50, ma200, utv_1y, tillvaxt, pe_tal)
 
@@ -137,7 +154,7 @@ with tab1:
       col1, col2, col3, col4 = st.columns(4)
       col1.metric(
           "Pris",
-          f"{pris:.2f} {valuta}" if pris else "Saknas",
+          f"{pris:.2f} {valuta}",
           f"{utv_idag:+.2f}% idag" if utv_idag is not None else None,
       )
       col2.metric("Data Score", f"{score} / 100")
@@ -148,8 +165,7 @@ with tab1:
       else:
         col4.metric("Direktavkastning", "Ingen / okänd")
 
-      if hist is not None and not hist.empty:
-        st.line_chart(hist["Close"], use_container_width=True)
+      st.line_chart(hist["Close"], use_container_width=True)
 
       st.markdown("### Historisk utveckling")
       c1, c2, c3, c4 = st.columns(4)
@@ -197,7 +213,7 @@ with tab1:
         else:
           st.write("Fonddata saknas för denna aktie.")
       except Exception:
-        st.write("Kunde inte hämta fonddata.")
+        st.write("Kunde inte hämta fonddata just nu.")
 
 # --- FLIK 2: TREND DETECTOR ---
 with tab2:
@@ -218,13 +234,19 @@ with tab2:
         try:
           h = yf.Ticker(t).history(period="5y")
           if len(h) > 25:
-            p_nu = h["Close"].iloc[-1]
-            p_igar = h["Close"].iloc[-2]
-            p_1m = h["Close"].iloc[-22] if len(h) > 22 else h["Close"].iloc[0]
-            p_1y = (
-                h["Close"].iloc[-253] if len(h) > 252 else h["Close"].iloc[0]
+            p_nu = float(h["Close"].iloc[-1])
+            p_igar = float(h["Close"].iloc[-2])
+            p_1m = (
+                float(h["Close"].iloc[-22])
+                if len(h) > 22
+                else float(h["Close"].iloc[0])
             )
-            p_5y = h["Close"].iloc[0]
+            p_1y = (
+                float(h["Close"].iloc[-253])
+                if len(h) > 252
+                else float(h["Close"].iloc[0])
+            )
+            p_5y = float(h["Close"].iloc[0])
             rader.append({
                 "Sektor / Tema": namn,
                 "Idag (%)": round(((p_nu - p_igar) / p_igar) * 100, 2),
